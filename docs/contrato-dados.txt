@@ -1,0 +1,261 @@
+TASK-002 — CONTRATO DE DADOS METEOROLÓGICOS
+ClimaTact · Decisão registrada em 2027-01-01
+Dependência: TASK-001 (docs/task-001-escolha-api.txt)
+
+======================================================================
+1. OBJETIVO E INDEPENDÊNCIA DA FONTE
+======================================================================
+
+Este documento define o contrato canônico da plataforma: o que é uma
+observação válida, quais campos existem, suas unidades, semântica e
+chave lógica. Os nomes e tipos são próprios do ClimaTact, não herdados
+do JSON do Open-Meteo; a seção 8 registra o mapeamento para a fonte
+escolhida, permitindo trocar a API sem alterar o contrato.
+
+======================================================================
+2. LOCALIDADE
+======================================================================
+
+location_id : sao-paulo-br
+nome        : São Paulo, SP, Brasil
+coordenadas canônicas (pedido à API): latitude=-23.5505, longitude=-46.6333
+fuso        : America/Sao_Paulo
+offset em 2026: -03:00 (utc_offset_seconds = -10800; sem horário de verão)
+
+O Open-Meteo devolve coordenadas ajustadas à célula da grade
+(aprox. -23.599998, -46.59999) e elevação interpolada (758.0 m).
+Esses valores são metadados de origem e NÃO substituem as coordenadas
+canônicas da localidade.
+
+======================================================================
+3. INTERVALO HISTÓRICO E COBERTURA
+======================================================================
+
+Granularidade: 1 observação por hora.
+
+Intervalo efetivo congelado (horário de São Paulo, GMT-3):
+  início : 2026-01-01T00:00 (SP)
+  fim    : 2026-12-26T20:00 (SP)
+  total  : 8637 horas consecutivas, sem lacunas internas
+
+Intervalo correspondente em UTC (representação interna):
+  início : 2026-01-01T03:00Z
+  fim    : 2026-12-26T23:00Z
+
+Justificativa do corte em 26/12: os modelos ERA5 / ERA5-Land /
+ERA5-Seamless têm atualização diária com atraso de 5 dias. Em
+2027-01-01, uma consulta até 2026-12-31 devolve 8760 horários, dos
+quais 8637 preenchidos e 123 finais como null. Requestando até
+end_date=2026-12-26, a API devolve 8640 horários (00:00..23:00),
+sendo que as 3 últimas horas (21:00–23:00 SP) ainda são null.
+
+Congelar o intervalo efetivo no último horário disponível torna o
+contrato reproduzível: ele não muda quando a API publica dias novos.
+Na ingestão, os 3 horários finais retornados pela API ficam FORA do
+intervalo contratado (recorte explícito por observed_at_utc, logado
+como "fora do período", não tratados como registro inválido de
+qualidade). Se a coleta for repetida no futuro, o recorte continua o
+mesmo: 8637 observações.
+
+======================================================================
+4. CHAVE LÓGICA E GRANULARIDADE
+======================================================================
+
+Granularidade: horária.
+Chave lógica da observação: (location_id, observed_at_utc)
+  - Composta, única e imutável.
+  - Não usar chave substituta (surrogate key) no contrato.
+  - Reexecuções devem ser idempotentes por essa chave: uma observação
+    por hora e por localidade, sem duplicidades.
+
+======================================================================
+5. CONVENÇÃO TEMPORAL (DECISÃO DETALHADA)
+======================================================================
+
+5.1 Fuso de origem da requisição
+  Requisitar a API com timezone=America/Sao_Paulo e
+  timeformat=iso8601. Motivo: start_date e end_date são interpretados
+  no fuso da requisição, então o recorte "2026-01-01 a 2026-12-26"
+  coincide exatamente com o calendário de São Paulo (8637 horas).
+
+5.2 Formato retornado pela API
+  Os campos de tempo VÊM COMO STRING LOCAL SEM OFFSET, por exemplo
+  "2026-06-01T00:00". O offset não está no timestamp: ele vem no
+  campo de topo utc_offset_seconds (-10800) da mesma resposta.
+  Portanto, a resposta é "hora de parede de SP + offset", não um
+  timestamp com fuso.
+
+5.3 Representação interna (Silver e seguintes)
+  Toda observação é armazenada em UTC, no campo observed_at_utc.
+  Conversão na Silver:
+      observed_at_utc = horário_local_retornado - utc_offset_seconds
+  Exemplo: "2026-06-01T00:00" com offset -10800
+        -> 2026-06-01T03:00Z
+  Antes de converter, validar que utc_offset_seconds == -10800 para
+  toda resposta do intervalo; qualquer divergência é erro de contrato
+  e leva a observação/resposta para investigação/quarantine.
+
+5.4 Por que pedir em SP e converter para UTC, em vez de pedir em GMT?
+  Duas alternativas foram avaliadas:
+
+  (A) ESCOLHIDA — pedir timezone=America/Sao_Paulo, converter p/ UTC
+      na Silver, voltar p/ hora local na Gold:
+      - O filtro de datas da API bate exatamente com o ano civil de SP.
+      - Bronze preserva fielmente o que a fonte entregou, incluindo
+        timezone e utc_offset_seconds nos metadados.
+      - A conversão é uma única subtração, e valida o offset da fonte.
+      - Separa responsabilidades: armazenamento = instante (UTC);
+        análise = calendário local (Gold).
+
+  (B) REJEITADA — pedir timezone=GMT para receber UTC direto:
+      - Como start_date/end_date também são interpretados no fuso
+        pedido, "2026" em GMT seria o ano UTC: começaria em
+        2025-12-31T21:00 SP e terminaria em 2026-12-31T20:00 SP,
+        deslocando a fronteira do ano local em 3 horas.
+      - A API só aceita datas (não hora), então não há como pedir
+        exatamente a partir de 2026-01-01T03:00Z sem baixar um dia
+        extra e filtrar depois.
+      - Perde-se a validação do offset informado pela fonte.
+
+  A conversão UTC -> local na Gold não é "desfazer" a conversão da
+  Silver: é a camada analítica aplicando a regra de negócio "dia
+  civil em São Paulo" para agregações diárias.
+
+5.5 Horário de verão
+  O Brasil não pratica horário de verão desde 2019; em 2026 o offset
+  é constante (-03:00). Ainda assim, o contrato guarda instante em
+  UTC, o que evita ambiguidades (hora inexistente ou repetida) caso o
+  intervalo ou a localidade mude no futuro. Para agregações diárias,
+  a conversão para data local deve usar America/Sao_Paulo (regras do
+  banco de fusos), não um offset fixo hardcoded.
+
+5.6 Semântica dos rótulos horários
+  Com observed_at_utc = 2026-06-01T03:00Z (= 00:00 SP), o valor de
+  precipitation_mm é a soma dos 60 minutos que terminam nesse
+  instante (23:00–00:00 SP / 02:00–03:00 UTC). As demais variáveis
+  são instantâneas no instante indicado, exceto wind_gusts_kmh (ver
+  seção 6). Essa convenção deve ser respeitada nas agregações da Gold.
+
+======================================================================
+6. DICIONÁRIO DE DADOS
+======================================================================
+
+Campos de identificação / tempo:
+
+  observed_at_utc   | timestamp (UTC) | não nulo | Instante da
+                    |                 |          | observação; parte
+                    |                 |          | da chave lógica.
+
+  location_id       | string          | não nulo | Identificador
+                    |                 |          | canônico da
+                    |                 |          | localidade
+                    |                 |          | ("sao-paulo-br");
+                    |                 |          | parte da chave.
+
+Variáveis meteorológicas (todas permitem null):
+
+  temperature_c     | float  | °C          | Temperatura do ar a 2 m,
+                    |        |             | instantânea.
+
+  relative_humidity_pct | integer | %      | Umidade relativa do ar
+                    |        |             | a 2 m, instantânea
+                    |        |             | (0–100).
+
+  precipitation_mm  | float  | mm          | Precipitação total
+                    |        |             | (chuva/showers/neve)
+                    |        |             | acumulada na hora que
+                    |        |             | antecede observed_at_utc;
+                    |        |             | precisão de origem 0,1 mm.
+
+  wind_speed_kmh    | float  | km/h        | Velocidade do vento a
+                    |        |             | 10 m, instantânea.
+
+  wind_direction_deg| integer| graus       | Direção do vento a 10 m,
+                    |        | (0–360)     | instantânea.
+
+  wind_gusts_kmh    | float  | km/h        | Rajada de vento a 10 m
+                    |        |             | associada à hora
+                    |        |             | indicada (máximo no
+                    |        |             | intervalo da hora,
+                    |        |             | conforme semântica do
+                    |        |             | provedor ERA5/ECMWF).
+
+  pressure_msl_hpa  | float  | hPa         | Pressão atmosférica
+                    |        |             | reduzida ao nível médio
+                    |        |             | do mar, instantânea.
+                    |        |             | Preferida em relação à
+                    |        |             | pressão de superfície
+                    |        |             | para não depender da
+                    |        |             | altitude do ponto.
+
+Unidades: conjunto métrico fixo (°C, %, mm, km/h, graus, hPa). Não há
+conversão de unidades entre a Bronze e a Silver; a Silver valida que
+as unidades declaradas pela resposta conferem com este contrato.
+
+======================================================================
+7. AUSÊNCIA, ZERO E VALORES INVÁLIDOS
+======================================================================
+
+- null (ausente): valor não fornecido/não disponível para aquela
+  hora e variável. É semântica explícita e permitido nas 7 variáveis.
+  Nunca substituir null por 0, média ou sentinela numérica.
+- 0 (zero): valor meteorológico válido e mensurável (ex.:
+  precipitation_mm = 0.0 significa que não choveu na hora;
+  wind_speed_kmh = 0.0 significa calmaria). Zero NÃO é ausência.
+- Valor inválido: tipo incompatível, fora do domínio físico ou
+  violação do contrato (ex.: umidade < 0 ou > 100, precipitação ou
+  velocidade de vento negativos, direção fora de 0–360, offset de
+  fuso diferente de -10800, timestamp fora do intervalo congelado).
+  Registros inválidos NÃO são descartados silenciosamente: vão para
+  a área de quarantine com o motivo da rejeição (TASK-007/008).
+- Faixas numéricas concretas de plausibilidade serão definidas na
+  TASK-007; aqui fica registrada apenas a semântica.
+
+Campos obrigatórios (não nulos): location_id, observed_at_utc.
+A ausência de qualquer um deles invalida a observação.
+
+======================================================================
+8. COMPATIBILIDADE COM A API ESCOLHIDA (TASK-001)
+======================================================================
+
+Fonte: Open-Meteo Historical Weather API
+Endpoint: https://archive-api.open-meteo.com/v1/archive
+Modelo fixo: era5_seamless
+Parâmetros: latitude=-23.5505&longitude=-46.6333
+            &start_date=2026-01-01&end_date=2026-12-26
+            &hourly=temperature_2m,relative_humidity_2m,precipitation,
+                    wind_speed_10m,wind_direction_10m,wind_gusts_10m,
+                    pressure_msl
+            &models=era5_seamless
+            &timezone=America/Sao_Paulo&timeformat=iso8601
+
+Mapeamento API -> contrato canônico:
+
+  API field              | unidade API | campo canônico        | unidade
+  -----------------------+-------------+-----------------------+--------
+  hourly.time +          | iso8601 +   | observed_at_utc       | UTC
+  utc_offset_seconds     | segundos    | (convertido)          |
+  temperature_2m         | °C          | temperature_c         | °C
+  relative_humidity_2m   | %           | relative_humidity_pct | %
+  precipitation          | mm          | precipitation_mm      | mm
+  wind_speed_10m         | km/h        | wind_speed_kmh        | km/h
+  wind_direction_10m     | °           | wind_direction_deg    | graus
+  wind_gusts_10m         | km/h        | wind_gusts_kmh        | km/h
+  pressure_msl           | hPa         | pressure_msl_hpa      | hPa
+
+A resposta traz hourly_units; a Silver valida que as unidades
+declaradas conferem com a tabela acima antes de aceitar os registros.
+O recorte do intervalo (seção 3) é aplicado antes da validação de
+qualidade: a requisição com end_date=2026-12-26 devolve 8640 posições,
+das quais apenas as 8637 até 20:00 SP pertencem ao contrato.
+
+Metadados de origem a preservar (fora da chave da observação):
+  - URL/parâmetros completos da requisição (inclusive models)
+  - latitude/longitude/elevation retornados (célula da grade)
+  - timezone, timezone_abbreviation e utc_offset_seconds
+  - data/hora da coleta e identificador da execução (TASK-005/006)
+
+Limitações herdadas da TASK-001 que afetam o contrato:
+  - dado é reanálise em grade (~11/25 km), não medição de estação;
+  - sem SLA; uso não-comercial; atribuição CC BY 4.0 obrigatória;
+  - atraso de 5 dias justifica o intervalo congelado da seção 3.

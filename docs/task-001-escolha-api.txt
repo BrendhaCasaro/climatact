@@ -1,0 +1,186 @@
+TASK-001 — SELEÇÃO E AVALIAÇÃO DA API METEOROLÓGICA
+ClimaTact · Decisão registrada em 2027-01-01
+
+======================================================================
+1. DECISÃO
+======================================================================
+
+Fonte escolhida: Open-Meteo — Historical Weather API (arquivo histórico)
+Endpoint: https://archive-api.open-meteo.com/v1/archive
+Modelo: era5_seamless (fixo, para reprodutibilidade)
+Localidade: São Paulo, Brasil (latitude=-23.5505, longitude=-46.6333)
+Intervalo alvo: 2026-01-01 a 2026-12-31 (granularidade horária)
+Fuso: America/Sao_Paulo, timeformat=iso8601
+
+Variáveis selecionadas (a confirmar na TASK-002):
+  - temperature_2m        (°C)
+  - relative_humidity_2m  (%)
+  - precipitation         (mm)
+  - wind_speed_10m        (km/h)
+  - pressure_msl          (hPa)
+
+URL de consulta de referência:
+https://archive-api.open-meteo.com/v1/archive?latitude=-23.5505&longitude=-46.6333&start_date=2026-01-01&end_date=2026-12-31&hourly=temperature_2m,relative_humidity_2m,precipitation,wind_speed_10m,pressure_msl&models=era5_seamless&timezone=America/Sao_Paulo&timeformat=iso8601
+
+======================================================================
+2. REFERÊNCIAS OFICIAIS
+======================================================================
+
+- Documentação da Historical Weather API:
+  https://open-meteo.com/en/docs/historical-weather-api
+- Termos de uso (limites, licença, não-comercial):
+  https://open-meteo.com/en/terms
+- Preços / planos (comparação free vs. comercial):
+  https://open-meteo.com/en/pricing
+- Licença dos dados (CC BY 4.0):
+  https://open-meteo.com/en/license
+
+======================================================================
+3. CONDIÇÕES DE USO E LIMITES VERIFICADOS
+======================================================================
+
+- Autenticação: não exigida no plano gratuito (sem API key, sem segredos).
+- Uso permitido: apenas não-comercial. O ClimaTact é projeto pessoal de
+  aprendizado, enquadrado na política.
+- Limites de requisição (free tier): 600/min, 5.000/h, 10.000/dia
+  (a página de pricing também lista 300.000/mês).
+- Paginação: inexistente; o intervalo inteiro vem em uma única resposta.
+- Licença dos dados: CC BY 4.0 — atribuição obrigatória ao Open-Meteo e
+  indicação de modificações quando os dados forem divulgados.
+- Disponibilidade: sem SLA/garantia de uptime; os termos podem ser
+  alterados e acessos abusivos podem ser bloqueados.
+- Cobertura temporal: ERA5 desde 1940; ERA5-Land desde 1950;
+  ECMWF IFS desde 2017. Todos horários.
+
+======================================================================
+4. POR QUE era5_seamless (E NÃO era5_land PURO)
+======================================================================
+
+A documentação define conjuntos de variáveis diferentes por modelo, e isso
+foi confirmado em consultas reais:
+
+  Com models=era5_land:
+    OK   -> temperature_2m, relative_humidity_2m
+    NULL -> precipitation, wind_speed_10m, pressure_msl
+    (a API devolve arrays inteiros de null; o modelo não fornece essas
+     variáveis no arquivo histórico do Open-Meteo)
+
+  Com models=era5_seamless:
+    OK   -> todas as 5 variáveis solicitadas
+    temperatura/umidade vêm do ERA5-Land (0,1°), e precipitação, vento e
+    pressão vêm do ERA5 (0,25°), sem mistura imprevisível de modelos.
+
+  Com models=era5:
+    OK   -> todas as 5 variáveis, porém com resolução de ~25 km em tudo.
+
+  best_match (padrão): REJEITADO para o projeto, porque seleciona modelos
+  automaticamente e pode mudar a fonte ao longo do tempo, quebrando a
+  reprodutibilidade exigida pelo projeto. era5_seamless mantém o melhor
+  equilíbrio entre resolução, completude das variáveis e contrato estável.
+
+Atenção: era5_seamless é um modelo composto, declarado explicitamente na
+consulta. O parâmetro models e a URL completa devem ser registrados como
+metadados na camada Bronze para garantir rastreabilidade.
+
+======================================================================
+5. EXEMPLO DE RESPOSTA REAL (sem credenciais)
+======================================================================
+
+Consulta: 2026-06-01, São Paulo, models=era5_seamless,
+timezone=America/Sao_Paulo. Trecho com as 3 primeiras horas do array
+(o payload completo tem 24 horários):
+
+{
+  "latitude": -23.599998,
+  "longitude": -46.59999,
+  "generationtime_ms": 0.2846717834472656,
+  "utc_offset_seconds": -10800,
+  "timezone": "America/Sao_Paulo",
+  "timezone_abbreviation": "GMT-3",
+  "elevation": 758.0,
+  "hourly_units": {
+    "time": "iso8601",
+    "temperature_2m": "°C",
+    "relative_humidity_2m": "%",
+    "precipitation": "mm",
+    "wind_speed_10m": "km/h",
+    "pressure_msl": "hPa"
+  },
+  "hourly": {
+    "time": ["2026-06-01T00:00", "2026-06-01T01:00", "2026-06-01T02:00", "..."],
+    "temperature_2m": [14.5, 14.3, 14.0, "..."],
+    "relative_humidity_2m": [100, 99, 99, "..."],
+    "precipitation": [0.0, 0.0, 0.0, "..."],
+    "wind_speed_10m": [4.8, 3.8, 4.5, "..."],
+    "pressure_msl": [1021.7, 1021.8, 1021.4, "..."]
+  }
+}
+
+Observações sobre a resposta:
+- latitude/longitude retornadas são a célula da grade (~-23.60, -46.60),
+  diferentes das coordenadas enviadas (-23.5505, -46.6333).
+- elevation (758 m) é a altitude interpolada da célula.
+- Dados são arrays paralelos indexados por "time"; valores ausentes são null.
+- As unidades vêm no próprio payload (hourly_units), facilitando a
+  normalização na Silver.
+
+======================================================================
+6. ALTERNATIVAS AVALIADAS
+======================================================================
+
+Meteostat (https://meteostat.net/, https://dev.meteostat.net/api)
+  - Dados de estações (observações agregadas de fontes públicas), horários.
+  - JSON API hospedada na RapidAPI: exige cadastro + chave, 500 req/mês,
+    máximo de 30 dias por requisição. Dumps CSV/Parquet não exigem chave.
+  - Tem lacunas, atraso variável; a opção padrão model=true preenche
+    falhas com dados modelados, misturando observação e modelo.
+  - Licença CC BY 4.0.
+  - Por que não: chave de terceiro, free tier pequeno, necessidade de
+    fragmentar o ano em blocos e risco de misturar dados observados e
+    estimados. Segunda melhor opção.
+
+INMET — BDMEP / Dados Históricos (https://bdmep.inmet.gov.br/,
+https://portal.inmet.gov.br/dadoshistoricos)
+  - Observações oficiais brasileiras de estações automáticas, horárias,
+    públicas e gratuitas, sem chave.
+  - Acesso por download de ZIP anual de todas as estações (não é API REST);
+    pacote de 2026 disponível apenas até 30/11/2026.
+  - CSV em latin-1, layouts que variam entre anos, sentinelas de valor
+    ausente (-9999), pressão medida na estação (não normalizada ao nível
+    do mar).
+  - Por que não: foge do objetivo de aprender ingestão via API HTTP e traz
+    muito trabalho de limpeza de arquivos para um escopo pequeno.
+
+======================================================================
+7. LIMITAÇÕES E TRADE-OFFS ACEITOS
+======================================================================
+
+1. Reanálise, não medição local: os valores são estimados por modelo
+   numário (grade de ~11/25 km), não lidos de um sensor em São Paulo.
+   Adequado para o projeto; não é "verdade de estação".
+2. Atraso de 5 dias nos modelos ERA5 / ERA5-Land / ERA5-Seamless:
+   em 2027-01-01, a consulta de 2026-01-01..2026-12-31 devolve 8760
+   horários, dos quais 8637 preenchidos até 2026-12-26T20:00 e as
+   últimas 123 horas como null. O ano fecha em torno de 05-06/01/2027.
+   Isso será tratado na TASK-002 (contrato e cobertura) e TASK-007/008
+   (validação e quarantine), não impede a escolha da API.
+3. Fuso horário: com timezone=America/Sao_Paulo e timeformat=iso8601, a
+   API usa offset fixo resolvido no momento da consulta e ignora DST no
+   meio do intervalo. 2026 não teve horário de verão no Brasil
+   (utc_offset_seconds=-10800 constante), então o contrato é estável para
+   este ano. Registrar utc_offset_seconds nos metadados do Bronze.
+4. Sem SLA, uso restrito a não-comercial e atribuição CC BY 4.0 obrigatória.
+   Mitigação: Bronze preserva a resposta original, permitindo auditoria e
+   reprocessamento.
+
+======================================================================
+8. CONCLUSÃO
+======================================================================
+
+Open-Meteo Historical Weather API atende a todos os critérios da TASK-001:
+histórico horário para São Paulo, todas as variáveis desejadas via
+era5_seamless, sem autenticação, limites generosos para uma única cidade
+e um único ano, documentação clara e licença aberta. Os trade-offs
+(reanálise em vez de estação, atraso de 5 dias, sem SLA) são conhecidos,
+pequenos frente ao escopo de aprendizado e serão registrados no contrato
+de dados na TASK-002.
